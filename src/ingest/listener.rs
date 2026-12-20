@@ -1052,6 +1052,7 @@ mod tests {
             api_addr: "127.0.0.1:3000".parse().unwrap(),
             galexie_dir: None,
             cors_allowed_origins: vec![],
+            events_query_timeout: Duration::from_millis(30_000),
             poll_interval_ms: 5_000,
             rpc_batch_limit: 100,
             database_max_connections: 10,
