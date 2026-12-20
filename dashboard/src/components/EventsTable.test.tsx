@@ -95,6 +95,36 @@ describe('EventsTable (#109)', () => {
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
   });
 
+  it('moves to the last valid page when a refresh shrinks the total', async () => {
+    const { fetchMock, respond } = controllableFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    render(<EventsTable contracts={[A]} refreshIntervalMs={25} />);
+
+    respond(page([event(1)], 150, 1));
+    await screen.findByText(/Page 1 of 3/);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    respond(page([event(2)], 150, 2));
+    await screen.findByText(/Page 2 of 3/);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    respond(page([event(3)], 150, 3));
+    await screen.findByText(/Page 3 of 3/);
+
+    // A refresh now reports only 60 events: page 3 no longer exists.
+    await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(3));
+    respond(page([], 60, 3));
+    await vi.waitFor(() => {
+      const last = urlOf(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!);
+      expect(last.searchParams.get('page')).toBe('2');
+    });
+    for (const [, text] of [...document.body.textContent!.matchAll(/Page (\d+) of (\d+)/g)].map((m) => [m[1], m[0]])) {
+      const [x, y] = text!.match(/\d+/g)!.map(Number);
+      expect(x).toBeLessThanOrEqual(y!);
+    }
+    respond(page([event(4)], 60, 2));
+    await screen.findByText(/Page 2 of 2/);
+    expect(screen.queryByTestId('events-empty')).not.toBeInTheDocument();
+  });
+
   it('has distinct loading, empty and error states, and retries after an error', async () => {
     const { fetchMock, respond } = controllableFetch();
     vi.stubGlobal('fetch', fetchMock);
