@@ -5,6 +5,7 @@ use crate::storage::{EventRepository, SyncCheckpoint};
 use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use async_trait::async_trait;
+use futures_util::future::try_join_all;
 use sqlx::PgPool;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -367,14 +368,12 @@ impl EventListener {
             }
         };
 
-        let mut responses = Vec::new();
-        for contract_ids in self.config.contract_ids.chunks(5) {
-            let response = source
-                .events(start.clone().into(), contract_ids, self.batch_limit)
-                .await
-                .inspect_err(|_| METRICS.rpc_error())?;
-            responses.push(response);
-        }
+        let chunk_requests = self.config.contract_ids.chunks(5).map(|contract_ids| {
+            source.events(start.clone().into(), contract_ids, self.batch_limit)
+        });
+        let responses = try_join_all(chunk_requests)
+            .await
+            .inspect_err(|_| METRICS.rpc_error())?;
 
         let latest_ledger = responses
             .iter()
@@ -866,6 +865,85 @@ mod tests {
             assert!(poll.iter().all(|start| start == &poll[0]));
             assert!(matches!(poll[0], StartPosition::Cursor(_)));
         }
+    }
+
+    #[tokio::test]
+    async fn chunk_requests_run_concurrently() {
+        struct BarrierRpc {
+            barrier: tokio::sync::Barrier,
+        }
+
+        #[async_trait]
+        impl EventSource for BarrierRpc {
+            async fn retention_window(&self) -> Result<RetentionWindow> {
+                Ok(WINDOW)
+            }
+
+            async fn events(
+                &self,
+                _start: EventStart,
+                contract_ids: &[String],
+                _limit: usize,
+            ) -> Result<GetEventsResponse> {
+                self.barrier.wait().await;
+                let contract = contract_ids.first().expect("chunk has a contract id");
+                let events = match contract.as_str() {
+                    "CCONTRACT0" => vec![
+                        event_for_contract(1_500, 2, 0, contract),
+                        event_for_contract(1_500, 4, 0, contract),
+                    ],
+                    "CCONTRACT5" => vec![
+                        event_for_contract(1_500, 1, 0, contract),
+                        // Duplicate event id across chunks, with a different contract.
+                        event_for_contract(1_500, 2, 0, contract),
+                    ],
+                    "CCONTRACT10" => vec![event_for_contract(1_500, 3, 0, contract)],
+                    _ => Vec::new(),
+                };
+                Ok(GetEventsResponse {
+                    events,
+                    latest_ledger: WINDOW.latest,
+                    latest_ledger_close_time: "0".to_string(),
+                    oldest_ledger: WINDOW.oldest,
+                    oldest_ledger_close_time: "0".to_string(),
+                    cursor: format!("cursor-{contract}"),
+                })
+            }
+        }
+
+        let mut config = sample_config();
+        config.contract_ids = (0..11).map(|id| format!("CCONTRACT{id}")).collect();
+        let listener = EventListener::new(config).with_batch_limit(3);
+        let rpc = BarrierRpc {
+            barrier: tokio::sync::Barrier::new(3),
+        };
+        let mut state = ListenerState::default();
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(1), listener.poll_once(&rpc, &mut state))
+                .await
+                .expect("chunk requests must run concurrently")
+                .unwrap();
+
+        assert!(outcome.page_full);
+        let actual: Vec<(String, String)> = outcome
+            .events
+            .iter()
+            .map(|event| (event.event_id.clone(), event.contract_id.clone()))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (event_id(1_500, 1, 0), "CCONTRACT5".to_string()),
+                (event_id(1_500, 2, 0), "CCONTRACT0".to_string()),
+                (event_id(1_500, 3, 0), "CCONTRACT10".to_string()),
+            ],
+            "merged by id, deduplicated, then truncated to the batch limit"
+        );
+        assert_eq!(
+            state.checkpoint().unwrap().cursor.as_deref(),
+            Some(event_id(1_500, 3, 0).as_str())
+        );
     }
 
     /// An RPC that always fails, like an unreachable node.
