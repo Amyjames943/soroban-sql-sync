@@ -26,6 +26,7 @@ function controllableFetch() {
 const urlOf = (call: unknown[]) => new URL(String(call[0]), 'http://dashboard.test');
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -96,6 +97,19 @@ describe('EventsTable (#109)', () => {
   });
 
   it('moves to the last valid page when a refresh shrinks the total', async () => {
+    const originalSetInterval = globalThis.setInterval;
+    let refresh: (() => void) | undefined;
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      if (timeout !== 25) return originalSetInterval(handler, timeout, ...(args as never[]));
+      refresh = () => {
+        if (typeof handler === 'function') handler(...args);
+      };
+      return 987654321;
+    }) as typeof setInterval);
     const { fetchMock, respond } = controllableFetch();
     vi.stubGlobal('fetch', fetchMock);
     render(<EventsTable contracts={[A]} refreshIntervalMs={25} />);
@@ -110,7 +124,10 @@ describe('EventsTable (#109)', () => {
     await screen.findByText(/Page 3 of 3/);
 
     // A refresh now reports only 60 events: page 3 no longer exists.
-    await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(3));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    refresh!();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(urlOf(fetchMock.mock.calls[3]!).searchParams.get('page')).toBe('3');
     respond(page([], 60, 3));
     await vi.waitFor(() => {
       const last = urlOf(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!);
